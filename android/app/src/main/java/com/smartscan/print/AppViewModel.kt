@@ -161,7 +161,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun setStatus(s: String) { toolStatus = s }
+    fun showToolStatus(s: String) { toolStatus = s }
     fun prefsForTools() = prefs
     fun appContext() = ctx
 
