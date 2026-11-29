@@ -84,5 +84,5 @@ dependencies {
     implementation("androidx.camera:camera-view:1.3.4")
     testImplementation("junit:junit:4.13.2")
     // Offline OCR (Tesseract). Language data lives in assets/tessdata (downloaded by the build workflow).
-    implementation("cz.adaptech.tesseract4android:tesseract4android:4.7.0")
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
 }
