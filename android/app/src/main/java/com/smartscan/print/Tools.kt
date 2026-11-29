@@ -135,7 +135,7 @@ fun ToolsScreen(vm: AppViewModel, onPickImages: () -> Unit, onShareImages: (List
                 val base = src.nameWithoutExtension.ifBlank { "Document" }
                 fun save(srcs: List<PdfTools.Src>, name: String, qq: PdfTools.Quality, stamp: ((android.graphics.Bitmap, Int, Int) -> Unit)? = null): Int {
                     val out = PdfTools.uniqueFile(app, name)
-                    val n = PdfTools.build(app, prefs, srcs, qq, out, stamp) { i, t -> vm.setStatus("$title: page $i of $t") }
+                    val n = PdfTools.build(app, prefs, srcs, qq, out, stamp) { i, t -> vm.showToolStatus("$title: page $i of $t") }
                     if (n > 0) vm.registerPdf(out, n) else out.delete()
                     return n
                 }
@@ -179,7 +179,7 @@ fun ToolsScreen(vm: AppViewModel, onPickImages: () -> Unit, onShareImages: (List
                     "compress" -> {
                         if (count > PdfTools.MAX_PAGES) return@runTool tooMany(count)
                         val out = PdfTools.uniqueFile(app, "$base compressed")
-                        val n = PdfTools.build(app, prefs, PdfTools.allPages(src), q, out) { i, t -> vm.setStatus("Compressing page $i of $t") }
+                        val n = PdfTools.build(app, prefs, PdfTools.allPages(src), q, out) { i, t -> vm.showToolStatus("Compressing page $i of $t") }
                         if (n == 0) { out.delete(); "Could not compress." }
                         else if (out.length() >= src.length()) { out.delete(); "This PDF is already small (${src.length() / 1024} KB); compressing would not help." }
                         else { vm.registerPdf(out, n); "${src.length() / 1024} KB -> ${out.length() / 1024} KB. Saved as a new document." }
