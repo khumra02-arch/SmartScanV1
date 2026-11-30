@@ -119,24 +119,15 @@ fun AppRoot(vm: AppViewModel) {
         else camPerm.launch(Manifest.permission.CAMERA)
     }
 
-    fun shareImages(files: List<File>) {
-        val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "image/jpeg"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files.map { pdfUri(ctx, it) }))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        ctx.startActivity(Intent.createChooser(send, "Share pictures"))
-    }
+    fun shareImages(files: List<File>) { Sharing.share(ctx, files, "Share pictures")?.let { vm.message = it } }
 
-    fun shareMany(list: List<DocEntry>) {
-        val files = list.map { File(it.pdf) }.filter { it.exists() }
-        if (files.isEmpty()) { vm.message = "Select documents first."; return }
-        val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = "application/pdf"
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(files.map { pdfUri(ctx, it) }))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    // files queued by the ViewModel (bulk share) go to the Android share sheet here
+    LaunchedEffect(vm.shareRequest) {
+        val req = vm.shareRequest
+        if (req != null) {
+            vm.shareRequest = null
+            Sharing.share(ctx, req, "Share documents")?.let { vm.message = it }
         }
-        ctx.startActivity(Intent.createChooser(send, "Share PDFs"))
     }
 
     val saveText = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -147,14 +138,7 @@ fun AppRoot(vm: AppViewModel) {
         }
     }
 
-    fun share(f: File) {
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, pdfUri(ctx, f))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        ctx.startActivity(Intent.createChooser(send, "Share PDF"))
-    }
+    fun share(f: File) { Sharing.share(ctx, listOf(f), "Share PDF")?.let { vm.message = it } }
 
     fun view(f: File) {
         val i = Intent(Intent.ACTION_VIEW).apply {
@@ -167,7 +151,8 @@ fun AppRoot(vm: AppViewModel) {
     LaunchedEffect(vm.message) {
         vm.message?.let { snack.showSnackbar(it); vm.message = null }
     }
-    BackHandler(enabled = vm.screen != Screen.HOME) {
+    BackHandler(enabled = vm.screen == Screen.RECENTS && vm.selecting) { vm.endSelection() }
+    BackHandler(enabled = vm.screen != Screen.HOME && !(vm.screen == Screen.RECENTS && vm.selecting)) {
         when (vm.screen) {
             Screen.CROP -> vm.cropCancel()
             Screen.CAMERA -> { vm.retakePage = null; vm.go(if (vm.pages.isNotEmpty()) Screen.REVIEW else Screen.HOME) }
@@ -224,7 +209,7 @@ fun AppRoot(vm: AppViewModel) {
                 Screen.CROP -> CropScreen(vm)
                 Screen.VIEWER -> ViewerScreen(vm, onShare = { share(File(it.pdf)) }, onOther = { view(File(it.pdf)) })
                 Screen.PRINT -> PrintScreen(vm)
-                Screen.RECENTS -> DocumentsScreen(vm, onView = { vm.openViewer(it) }, onShare = { share(File(it.pdf)) }, onShareMany = { shareMany(it) })
+                Screen.RECENTS -> DocumentsScreen(vm, onView = { vm.openViewer(it) }, onShare = { share(File(it.pdf)) })
                 Screen.TOOLS -> ToolsScreen(vm, onPickImages = { pickImages.launch(arrayOf("image/*")) }, onShareImages = { shareImages(it) })
                 Screen.SETTINGS -> SettingsScreen(vm)
             }

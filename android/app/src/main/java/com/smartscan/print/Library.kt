@@ -1,8 +1,11 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
 package com.smartscan.print
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +39,10 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
+import androidx.compose.material.icons.rounded.Compress
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.MergeType
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
@@ -57,7 +64,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -83,15 +93,21 @@ private val SORTS = listOf("Newest", "Name", "Pages", "Size")
  * (move, share, delete) and the "Recently deleted" bin (30 days).
  */
 @Composable
-fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocEntry) -> Unit, onShareMany: (List<DocEntry>) -> Unit) {
+fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocEntry) -> Unit) {
     LaunchedEffect(Unit) { vm.refreshRecents() }
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("all") } // all, fav, bin, or "f:<folder>"
     var grid by remember { mutableStateOf(true) }
     var sort by remember { mutableIntStateOf(0) }
     var sortMenu by remember { mutableStateOf(false) }
-    var selecting by remember { mutableStateOf(false) }
-    val selected = remember { mutableStateListOf<Long>() }
+    // selection lives in the ViewModel: it survives grid/list switches, folder changes and screen rotation
+    val selecting = vm.selecting
+    val selected = vm.selection
+    var shareMenu by remember { mutableStateOf(false) }
+    var favMenu by remember { mutableStateOf(false) }
+    val exportPick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) vm.exportSelected(uri) }
+    // forget documents that no longer exist (deleted / moved to the bin elsewhere)
+    LaunchedEffect(vm.recents) { val ids = vm.recents.map { it.id }.toSet(); vm.selection.removeAll { it !in ids } }
     var renameTarget by remember { mutableStateOf<DocEntry?>(null) }
     var renameText by remember { mutableStateOf("") }
     var moveTargets by remember { mutableStateOf<List<Long>?>(null) }
@@ -119,15 +135,20 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
         else -> shown.sortedByDescending { it.created }
     }
     fun toggle(e: DocEntry) { if (e.id in selected) selected.remove(e.id) else selected.add(e.id) }
-    fun endSelect() { selecting = false; selected.clear() }
+    fun endSelect() { vm.endSelection() }
+    val allShownSelected = shown.isNotEmpty() && shown.all { it.id in selected }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(if (selecting) "${selected.size} selected" else "Documents", fontSize = 24.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (!inBin) {
-                IconButton({ if (selecting) endSelect() else selecting = true }) {
-                    Icon(if (selecting) Icons.Rounded.Close else Icons.Rounded.CheckCircle, "Select")
+            if (selecting) {
+                TextButton({ if (allShownSelected) vm.deselect(shown.map { it.id }) else vm.selectAll(shown.map { it.id }) }) {
+                    Text(if (allShownSelected) "Deselect all" else "Select all")
                 }
+                TextButton({ selected.clear() }, enabled = selected.isNotEmpty()) { Text("Clear") }
+                IconButton({ endSelect() }) { Icon(Icons.Rounded.Close, "Cancel selection") }
+            } else if (!inBin) {
+                IconButton({ vm.selecting = true }) { Icon(Icons.Rounded.CheckCircle, "Select") }
             }
             Box {
                 IconButton({ sortMenu = true }) { Icon(Icons.Rounded.SwapVert, "Sort") }
@@ -200,14 +221,18 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
                     val exists = File(e.pdf).exists()
                     val on = e.id in selected
                     Surface(
-                        onClick = { if (selecting) toggle(e) else if (exists && !inBin) onView(e) }, shape = RoundedCornerShape(16.dp), shadowElevation = 2.dp,
+                        modifier = Modifier.combinedClickable(onClick = { if (selecting) toggle(e) else if (exists && !inBin) onView(e) }, onLongClick = { if (!inBin) { vm.selecting = true; if (e.id !in selected) selected.add(e.id) } }), shape = RoundedCornerShape(16.dp), shadowElevation = 2.dp,
                         color = MaterialTheme.colorScheme.surface, border = if (on) BorderStroke(3.dp, MaterialTheme.colorScheme.primary) else null
                     ) {
                         Column {
                             Box {
                                 DocThumb(e, Modifier.fillMaxWidth().aspectRatio(0.78f))
                                 if (e.fav) Icon(Icons.Rounded.Star, "Favourite", tint = Color(0xFFFFB300), modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(20.dp))
-                                if (on) Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(26.dp))
+                                if (selecting) Icon(
+                                    if (on) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, if (on) "Selected" else "Not selected",
+                                    tint = if (on) MaterialTheme.colorScheme.primary else Color.White,
+                                    modifier = Modifier.align(Alignment.TopEnd).padding(6.dp).size(26.dp)
+                                )
                             }
                             Row(Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
@@ -227,7 +252,7 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
                     val exists = File(e.pdf).exists()
                     val on = e.id in selected
                     Surface(
-                        onClick = { if (selecting) toggle(e) else if (exists && !inBin) onView(e) }, shape = RoundedCornerShape(14.dp), shadowElevation = 1.dp,
+                        modifier = Modifier.combinedClickable(onClick = { if (selecting) toggle(e) else if (exists && !inBin) onView(e) }, onLongClick = { if (!inBin) { vm.selecting = true; if (e.id !in selected) selected.add(e.id) } }), shape = RoundedCornerShape(14.dp), shadowElevation = 1.dp,
                         color = MaterialTheme.colorScheme.surface, border = if (on) BorderStroke(3.dp, MaterialTheme.colorScheme.primary) else null
                     ) {
                         Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -240,7 +265,10 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
                                 Muted("${DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(e.created))} - ${e.pages} page(s) - ${File(e.pdf).length() / 1024} KB" +
                                     (if (e.folder.isNotEmpty()) " - ${e.folder}" else ""), 12)
                             }
-                            if (selecting) Icon(if (on) Icons.Rounded.CheckCircle else Icons.Rounded.Folder, null, tint = if (on) MaterialTheme.colorScheme.primary else Color.Transparent)
+                            if (selecting) Icon(
+                                if (on) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked, if (on) "Selected" else "Not selected",
+                                tint = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline, modifier = Modifier.size(28.dp)
+                            )
                             else menuFor(e, exists)
                         }
                     }
@@ -250,11 +278,30 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
         }
 
         if (selecting) {
+            val has = selected.isNotEmpty()
             Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primaryContainer, shadowElevation = 6.dp, modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                Row(Modifier.fillMaxWidth().padding(4.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                    TextButton({ if (selected.isNotEmpty()) moveTargets = selected.toList() }) { Icon(Icons.Rounded.Folder, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Move") }
-                    TextButton({ onShareMany(vm.recents.filter { it.id in selected }); }) { Icon(Icons.Rounded.Share, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Share") }
-                    TextButton({ if (selected.isNotEmpty()) confirmDelete = selected.toList() }) { Icon(Icons.Rounded.Delete, null, Modifier.size(18.dp)); Spacer(Modifier.width(4.dp)); Text("Delete") }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Box {
+                        BulkBtn(Icons.Rounded.Share, "Share", has) { shareMenu = true }
+                        DropdownMenu(shareMenu, { shareMenu = false }) {
+                            DropdownMenuItem({ Text("Share ${selected.size} PDF file(s)") }, { shareMenu = false; vm.shareSelectedPdfs() })
+                            DropdownMenuItem({ Text("Share as pictures (JPEG)") }, { shareMenu = false; vm.shareSelectedImages() })
+                        }
+                    }
+                    BulkBtn(Icons.Rounded.Folder, "Move", has) { moveTargets = selected.toList() }
+                    BulkBtn(Icons.Rounded.ContentCopy, "Copy", has) { vm.copySelected() }
+                    Box {
+                        BulkBtn(Icons.Rounded.Star, "Favourite", has) { favMenu = true }
+                        DropdownMenu(favMenu, { favMenu = false }) {
+                            DropdownMenuItem({ Text("Add to favourites") }, { favMenu = false; vm.favoriteSelected(true) })
+                            DropdownMenuItem({ Text("Remove from favourites") }, { favMenu = false; vm.favoriteSelected(false) })
+                        }
+                    }
+                    BulkBtn(Icons.Rounded.MergeType, "Merge", selected.size >= 2) { vm.mergeSelected(false) }
+                    BulkBtn(Icons.Rounded.Compress, "Compress", has) { vm.compressSelected() }
+                    BulkBtn(Icons.Rounded.Print, "Print", has) { vm.printSelected() }
+                    BulkBtn(Icons.Rounded.Download, "Export", has) { exportPick.launch(null) }
+                    BulkBtn(Icons.Rounded.Delete, "Delete", has) { confirmDelete = selected.toList() }
                 }
             }
         }
@@ -304,5 +351,17 @@ fun DocumentsScreen(vm: AppViewModel, onView: (DocEntry) -> Unit, onShare: (DocE
             confirmButton = { TextButton({ vm.renameFolder(old, folderText); if (filter == "f:$old") filter = "f:${folderText.trim()}"; renameFolderOld = null }) { Text("Save") } },
             dismissButton = { TextButton({ renameFolderOld = null }) { Text("Cancel") } }
         )
+    }
+}
+
+@Composable
+private fun BulkBtn(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Column(
+        Modifier.clip(RoundedCornerShape(12.dp)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        val c = if (enabled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.35f)
+        Icon(icon, label, tint = c, modifier = Modifier.size(24.dp))
+        Text(label, color = c, fontSize = 11.sp, maxLines = 1)
     }
 }

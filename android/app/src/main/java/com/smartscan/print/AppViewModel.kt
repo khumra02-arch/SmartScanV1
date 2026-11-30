@@ -120,6 +120,130 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         recents = history.list()
     }
 
+    // ---------------------------------------------------------------- multi-select and bulk actions
+    val selection = mutableStateListOf<Long>()
+    var selecting by mutableStateOf(false)
+    /** Files waiting to be handed to the Android share sheet (consumed by the UI). */
+    var shareRequest by mutableStateOf<List<File>?>(null)
+
+    fun selectAll(ids: List<Long>) { ids.forEach { if (it !in selection) selection.add(it) } }
+    fun deselect(ids: List<Long>) { selection.removeAll(ids.toSet()) }
+    fun endSelection() { selection.clear(); selecting = false }
+    fun selectedDocs(): List<DocEntry> = selection.mapNotNull { id -> recents.firstOrNull { it.id == id } }
+
+    /** Runs op for every selected document with progress; a missing or failing document never stops the others. */
+    private fun runBulk(title: String, clearAfter: Boolean = false, op: (DocEntry) -> Boolean) {
+        val docs = selectedDocs()
+        if (docs.isEmpty()) { message = "Select documents first."; return }
+        runTool(title) {
+            var ok = 0
+            var bad = 0
+            docs.forEachIndexed { i, d ->
+                showToolStatus("$title ${i + 1} of ${docs.size}")
+                val r = try { File(d.pdf).exists() && op(d) } catch (e: Throwable) { false }
+                if (r) ok++ else bad++
+            }
+            recents = history.list()
+            if (clearAfter) endSelection()
+            "$title: $ok done" + if (bad > 0) ", $bad skipped (missing, unreadable or too large)" else ""
+        }
+    }
+
+    fun shareSelectedPdfs() {
+        val docs = selectedDocs()
+        if (docs.isEmpty()) { message = "Select documents first."; return }
+        val files = docs.map { File(it.pdf) }
+        if (files.none { it.exists() }) { message = "The selected files are missing."; return }
+        shareRequest = files
+    }
+
+    /** Every page of every selected document as a JPEG picture, then the share sheet. */
+    fun shareSelectedImages() {
+        val docs = selectedDocs()
+        if (docs.isEmpty()) { message = "Select documents first."; return }
+        runTool("Preparing pictures") {
+            val imgs = ArrayList<File>()
+            docs.forEachIndexed { i, d ->
+                showToolStatus("Preparing pictures ${i + 1} of ${docs.size}")
+                val f = File(d.pdf)
+                if (f.exists() && imgs.size < Sharing.MAX_FILES) imgs += PdfTools.toImages(ctx, f)
+            }
+            if (imgs.isEmpty()) "Could not create pictures from the selection."
+            else {
+                shareRequest = imgs.take(Sharing.MAX_FILES)
+                "${imgs.size} picture(s) ready"
+            }
+        }
+    }
+
+    fun copySelected() = runBulk("Copying") { d ->
+        val dst = PdfTools.uniqueFile(ctx, d.name + " copy")
+        File(d.pdf).copyTo(dst)
+        val id = history.upsert(-1, dst.nameWithoutExtension, dst.absolutePath, d.pages, d.mode)
+        history.setFolder(id, d.folder)
+        true
+    }
+
+    fun favoriteSelected(fav: Boolean) {
+        val docs = selectedDocs()
+        if (docs.isEmpty()) { message = "Select documents first."; return }
+        lib { docs.forEach { history.setFav(it.id, fav) } }
+    }
+
+    fun compressSelected() = runBulk("Compressing") { d ->
+        val src = File(d.pdf)
+        if (Pipeline.pdfPageCount(src) > PdfTools.MAX_PAGES) false
+        else {
+            val out = PdfTools.uniqueFile(ctx, d.name + " compressed")
+            val n = PdfTools.build(ctx, prefs, PdfTools.allPages(src), PdfTools.QUALITIES[1], out)
+            if (n > 0 && out.length() < src.length()) { history.upsert(-1, out.nameWithoutExtension, out.absolutePath, n, Native.MODE_ORIGINAL); true }
+            else { out.delete(); false }
+        }
+    }
+
+    /** Copies the selected PDFs into a folder the user picked (Downloads, SD card, USB ...). */
+    fun exportSelected(tree: Uri) = runBulk("Exporting") { d ->
+        val parent = android.provider.DocumentsContract.buildDocumentUriUsingTree(tree, android.provider.DocumentsContract.getTreeDocumentId(tree))
+        val dst = android.provider.DocumentsContract.createDocument(ctx.contentResolver, parent, "application/pdf", d.name + ".pdf")
+        if (dst == null) false
+        else {
+            ctx.contentResolver.openOutputStream(dst)?.use { o -> File(d.pdf).inputStream().use { it.copyTo(o) } }
+            true
+        }
+    }
+
+    /** Merges the selected PDFs (in selection order) into one new document; optionally opens it for printing. */
+    fun mergeSelected(thenPrint: Boolean = false) {
+        val docs = selectedDocs()
+        if (docs.size < 2) { message = "Select at least two PDFs to merge."; return }
+        runTool("Merging") {
+            val files = docs.map { File(it.pdf) }
+            val missing = files.count { !it.exists() }
+            if (missing > 0) return@runTool "$missing selected file(s) are missing. Nothing was merged."
+            val srcs = files.flatMap { PdfTools.allPages(it) }
+            if (srcs.size > PdfTools.MAX_PAGES) return@runTool "Too many pages (${srcs.size}). Merging handles up to ${PdfTools.MAX_PAGES} pages at once."
+            val out = PdfTools.uniqueFile(ctx, "Merged")
+            val n = PdfTools.build(ctx, prefs, srcs, PdfTools.QUALITIES[2], out) { i, t -> showToolStatus("Merging page $i of $t") }
+            if (n == 0) { out.delete(); return@runTool "Could not merge these files." }
+            registerPdf(out, n)
+            if (thenPrint) {
+                val e = recents.firstOrNull { it.pdf == out.absolutePath }
+                if (e != null) viewModelScope.launch(Dispatchers.Main) { endSelection(); openForPrint(e) }
+            }
+            "Merged $n pages into ${out.nameWithoutExtension}."
+        }
+    }
+
+    /** Android prints one document per job, so several documents are merged first. */
+    fun printSelected() {
+        val docs = selectedDocs()
+        when {
+            docs.isEmpty() -> message = "Select documents first."
+            docs.size == 1 -> if (File(docs[0].pdf).exists()) { endSelection(); openForPrint(docs[0]) } else message = "The file is missing."
+            else -> mergeSelected(true)
+        }
+    }
+
     // ---------------------------------------------------------------- OCR
     fun runOcr(file: File, id: Long, title: String) {
         if (ocrBusy) return
