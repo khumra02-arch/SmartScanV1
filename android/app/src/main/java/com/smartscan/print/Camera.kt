@@ -221,7 +221,7 @@ fun CameraScreen(vm: AppViewModel, onDone: (List<Uri>) -> Unit, onCancel: () -> 
                         if (out[10] > 0.2f) frameAspect = out[10]
                         warning = when {
                             out[9] in 1f..55f -> "Too dark - turn on the light"
-                            out[8] in 0.1f..30f -> "Blurry - hold the phone steady"
+                            out[8] in 0.1f..45f -> "Blurry - hold the phone steady"
                             else -> null
                         }
                         if (found) {
@@ -238,7 +238,7 @@ fun CameraScreen(vm: AppViewModel, onDone: (List<Uri>) -> Unit, onCancel: () -> 
                             progress = (held.toFloat() / stableMs).coerceIn(0f, 1f)
                             val shot = tracker.shotQuad
                             if (!tracker.armed && shot != null && tracker.shift(shot, q) > 0.12f) tracker.armed = true
-                            if (autoOn && tracker.armed && progress >= 1f && out[8] >= 25f && quadArea(q) > 0.2f && !capturing && countdown == 0) {
+                            if (autoOn && tracker.armed && progress >= 1f && out[8] >= 45f && quadArea(q) > 0.2f && !capturing && countdown == 0) {
                                 tracker.armed = false
                                 tracker.shotQuad = q
                                 progress = 0f
