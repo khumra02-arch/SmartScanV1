@@ -46,15 +46,49 @@ int oddAtLeast(double v, int lo) {
     return (k % 2 == 0) ? k + 1 : k;
 }
 
-// Finds the page outline. workSide = long side of the working copy (900 for stills, ~480 for live frames).
-// Works on a grayscale or BGR image.
-bool detectDocument(const cv::Mat& img, Quad& out, int workSide = 900, double minArea = 0.2) {
+// Paper-likeness of a candidate quad: rectangular hull, brighter than its surroundings, uniform inside,
+// not glued to the frame border. Higher is better; < 0 means "not a page".
+double scoreQuad(const cv::Mat& g, const std::vector<cv::Point2f>& q, double hullArea, double* rectOut) {
+    const double W = g.cols, H = g.rows;
+    double qa = cv::contourArea(q);
+    double a = qa / (W * H);
+    if (a < 0.10 || a > 0.92) return -1;
+    double r = std::min(1.0, hullArea / std::max(qa, 1.0));
+    const double m = 0.012 * std::max(W, H);
+    int touch = 0;
+    for (const auto& p : q) if (p.x < m || p.y < m || p.x > W - m || p.y > H - m) ++touch;
+    std::vector<cv::Point> qi;
+    for (const auto& p : q) qi.emplace_back(cvRound(p.x), cvRound(p.y));
+    cv::Mat inner = cv::Mat::zeros(g.size(), CV_8UC1);
+    cv::fillConvexPoly(inner, qi, cv::Scalar(255));
+    int k = oddAtLeast(0.04 * std::max(W, H), 5);
+    cv::Mat er, ring, dil;
+    cv::erode(inner, er, cv::Mat::ones(k, k, CV_8U));
+    cv::dilate(inner, dil, cv::Mat::ones(2 * k + 1, 2 * k + 1, CV_8U));
+    cv::subtract(dil, inner, ring);
+    if (cv::countNonZero(er) == 0 || cv::countNonZero(ring) == 0) return -1;
+    double mi = cv::mean(g, er)[0], mo = cv::mean(g, ring)[0];
+    double c = std::clamp((mi - mo) / 70.0, -0.5, 1.0);
+    cv::Mat darkM;
+    cv::compare(g, mi * 0.55, darkM, cv::CMP_LT);
+    cv::bitwise_and(darkM, er, darkM);
+    double dark = static_cast<double>(cv::countNonZero(darkM)) / cv::countNonZero(er);
+    if (rectOut) *rectOut = r;
+    return std::pow(r, 4) * (0.4 + c) * std::pow(a, 0.4) * (1 - 0.12 * touch) * (1 - 1.5 * dark);
+}
+
+// Finds the single most paper-like sheet. Candidates come from several brightness masks; each is scored
+// as a whole (shape, contrast with surroundings, uniformity) so a pad, desk, clothes or a second sheet
+// underneath loses against the front page. workSide = long side of the working copy.
+// conf (optional) receives the score of the winner; rect the hull/quad ratio.
+bool detectDocument(const cv::Mat& img, Quad& out, int workSide = 900, double minArea = 0.2,
+                    double* conf = nullptr, double* rect = nullptr) {
     cv::Mat sm;
     double sc = static_cast<double>(workSide) / std::max(img.cols, img.rows);
     if (sc < 1.0) cv::resize(img, sm, cv::Size(), sc, sc, cv::INTER_AREA);
     else sm = img;
     sc = static_cast<double>(sm.cols) / img.cols;
-    const double f = std::min(1.0, workSide / 900.0);
+    const double f = std::max(sm.cols, sm.rows) / 900.0;
 
     cv::Mat g;
     if (sm.channels() == 1) g = sm.clone();
@@ -62,31 +96,51 @@ bool detectDocument(const cv::Mat& img, Quad& out, int workSide = 900, double mi
     const int bk = oddAtLeast(7 * f, 3);
     cv::GaussianBlur(g, g, cv::Size(bk, bk), 0);
 
-    cv::Mat th, ed;
-    cv::threshold(g, th, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
-    const int ck = oddAtLeast(15 * f, 5);
-    cv::morphologyEx(th, th, cv::MORPH_CLOSE,
-                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(ck, ck)));
-    cv::Canny(g, ed, 40, 120);
-    const int dk = oddAtLeast(5 * f, 3);
-    cv::dilate(ed, ed, cv::Mat::ones(dk, dk, CV_8U));
+    std::vector<cv::Mat> masks;
+    cv::Mat m1;
+    double t1 = cv::threshold(g, m1, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+    masks.push_back(m1);
+    {   // second Otsu inside the bright class: separates a white sheet from a light table / pad edge
+        std::vector<uint8_t> up;
+        for (int y = 0; y < g.rows; ++y) {
+            const uint8_t* p = g.ptr<uint8_t>(y);
+            for (int x = 0; x < g.cols; ++x) if (p[x] > t1) up.push_back(p[x]);
+        }
+        if (up.size() > 0.08 * g.rows * g.cols) {
+            cv::Mat col(static_cast<int>(up.size()), 1, CV_8UC1, up.data()), tmp;
+            double t2 = cv::threshold(col, tmp, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU);
+            cv::Mat m2;
+            cv::threshold(g, m2, t2, 255, cv::THRESH_BINARY);
+            masks.push_back(m2);
+        }
+    }
+    {   // local contrast: brighter than a heavily blurred background
+        cv::Mat bg, a16, b16, d, m3;
+        int bgk = oddAtLeast(0.25 * std::max(g.rows, g.cols), 31);
+        cv::GaussianBlur(g, bg, cv::Size(bgk, bgk), 0);
+        g.convertTo(a16, CV_16S); bg.convertTo(b16, CV_16S);
+        cv::subtract(a16, b16, d);
+        cv::compare(d, 8, m3, cv::CMP_GT);
+        masks.push_back(m3);
+    }
 
-    const double total = static_cast<double>(sm.rows) * sm.cols;
-    double bestArea = 0;
+    double bestScore = -1, bestRect = 0;
     std::vector<cv::Point2f> best;
-    const cv::Mat* masks[2] = {&th, &ed};
-    for (const cv::Mat* m : masks) {
+    const int k = oddAtLeast(11 * f, 5);
+    const cv::Mat ker = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(k, k));
+    for (cv::Mat& m : masks) {
+        cv::morphologyEx(m, m, cv::MORPH_CLOSE, ker);
+        cv::morphologyEx(m, m, cv::MORPH_OPEN, ker);
         std::vector<std::vector<cv::Point>> cs;
-        cv::findContours(*m, cs, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
-        std::sort(cs.begin(), cs.end(), [](const std::vector<cv::Point>& a,
-                                           const std::vector<cv::Point>& b) {
+        cv::findContours(m, cs, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
+        std::sort(cs.begin(), cs.end(), [](const std::vector<cv::Point>& a, const std::vector<cv::Point>& b) {
             return cv::contourArea(a) > cv::contourArea(b);
         });
-        for (size_t i = 0; i < cs.size() && i < 5; ++i) {
-            double area = cv::contourArea(cs[i]);
-            if (area < minArea * total || area > 0.98 * total) continue;
+        for (size_t i = 0; i < cs.size() && i < 6; ++i) {
             std::vector<cv::Point> hull, ap;
             cv::convexHull(cs[i], hull);
+            double ha = cv::contourArea(hull);
+            if (ha < std::min(minArea, 0.10) * g.rows * g.cols) continue;
             cv::approxPolyDP(hull, ap, 0.02 * cv::arcLength(hull, true), true);
             std::vector<cv::Point2f> q;
             if (ap.size() == 4) {
@@ -96,13 +150,26 @@ bool detectDocument(const cv::Mat& img, Quad& out, int workSide = 900, double mi
                 cv::minAreaRect(hull).points(pts);
                 q.assign(pts, pts + 4);
             }
-            double qa = cv::contourArea(q);
-            if (qa > bestArea) { bestArea = qa; best = q; }
+            double r = 0;
+            double s = scoreQuad(g, q, ha, &r);
+            if (s > bestScore) { bestScore = s; best = q; bestRect = r; }
         }
     }
-    if (best.size() != 4) return false;
+    if (best.size() != 4 || bestScore <= 0) return false;
     for (auto& p : best) { p.x = static_cast<float>(p.x / sc); p.y = static_cast<float>(p.y / sc); }
     out = orderQuad(best);
+    {   // grow ~1.5% outward so edge letters and lines are never clipped
+        cv::Point2f c(0, 0);
+        for (const auto& p : out) c += p;
+        c *= 0.25f;
+        for (auto& p : out) {
+            p = c + (p - c) * 1.015f;
+            p.x = std::clamp(p.x, 0.f, static_cast<float>(img.cols - 1));
+            p.y = std::clamp(p.y, 0.f, static_cast<float>(img.rows - 1));
+        }
+    }
+    if (conf) *conf = bestScore;
+    if (rect) *rect = bestRect;
     return true;
 }
 
@@ -527,8 +594,25 @@ SS_API int ss_detect_gray(const uint8_t* y, int w, int h, int stride, int rotate
             stats[2] = static_cast<float>(g.cols) / static_cast<float>(g.rows);
         }
         Quad q;
-        if (!detectDocument(g, q, 400, 0.12)) return 0;
+        double conf = 0, rect = 0;
+        if (!detectDocument(g, q, 480, 0.12, &conf, &rect)) return 0;
         if (!plausibleQuad(q, g.cols, g.rows)) return 0;
+        // Not clearly a sheet of paper (floor, clothes, a pad): show nothing and never auto-capture.
+        if (conf < 0.45 || rect < 0.86) return 0;
+        if (stats) {
+            // Sharpness measured on the page itself (not the whole frame): blurry text must not pass.
+            cv::Rect bb = cv::boundingRect(std::vector<cv::Point2f>(q.begin(), q.end())) & cv::Rect(0, 0, g.cols, g.rows);
+            if (bb.width > 8 && bb.height > 8) {
+                cv::Mat roi = g(bb), sm2, lap;
+                double s2 = std::min(1.0, 400.0 / std::max(roi.cols, roi.rows));
+                if (s2 < 1.0) cv::resize(roi, sm2, cv::Size(), s2, s2, cv::INTER_AREA);
+                else sm2 = roi;
+                cv::Laplacian(sm2, lap, CV_32F);
+                cv::Scalar mean2, sd2;
+                cv::meanStdDev(lap, mean2, sd2);
+                stats[0] = static_cast<float>(sd2[0] * sd2[0]);
+            }
+        }
         if (quad8)
             for (int i = 0; i < 4; ++i) {
                 quad8[2 * i] = q[i].x / static_cast<float>(g.cols);
@@ -690,6 +774,6 @@ SS_API uint8_t* ss_decode_preview(const uint8_t* data, int len, int rotate_deg, 
 }
 
 SS_API void ss_free(void* p) { std::free(p); }
-SS_API const char* ss_version(void) { return "1.3.0"; }
+SS_API const char* ss_version(void) { return "1.4.0"; }
 
 }  // extern "C"
